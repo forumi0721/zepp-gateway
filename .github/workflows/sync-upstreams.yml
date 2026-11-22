@@ -1,0 +1,69 @@
+name: Sync Upstream Submodules
+
+on:
+  schedule:
+    # Weekly on Monday 09:00 KST (00:00 UTC)
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstreams:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Update submodules from upstream
+        id: update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git submodule update --remote --merge
+          if git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install package and run tests
+        if: steps.update.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        id: test
+        continue-on-error: ${{ steps.update.outputs.changed == 'true' }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,mcp]"
+          ruff check .
+          pytest
+
+      - name: Create Pull Request for Copilot review
+        if: steps.update.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "chore(submodules): sync upstream Zepp/Amazfit repositories"
+          branch: sync/upstream-submodules
+          delete-branch: true
+          title: "chore(submodules): sync upstream Zepp/Amazfit repositories"
+          body: |
+            Automated weekly sync of the three upstream submodules:
+            - `submodules/dhaval_zepp-mcp`
+            - `submodules/fjulio_amazfit-mcp`
+            - `submodules/matheus_amazfit-mcp`
+
+            **Test status**: `${{ steps.test.outcome }}`
+
+            ### Review Checklist (for Copilot / Maintainer)
+            - [ ] Verify `ZeppAuthManager` token injection still matches `dhaval_zepp-mcp` and `fjulio_amazfit-mcp` signatures.
+            - [ ] Verify `ReaderAdapter`, `WriterAdapter`, and `AnalyzerAdapter` imports and return shapes.
+            - [ ] Confirm `pytest` passes cleanly.

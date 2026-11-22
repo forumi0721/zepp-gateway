@@ -1,0 +1,9 @@
+[submodule "submodules/dhaval_zepp-mcp"]
+	path = submodules/dhaval_zepp-mcp
+	url = https://github.com/DhavalBhimani44/zepp-mcp
+[submodule "submodules/fjulio_amazfit-mcp"]
+	path = submodules/fjulio_amazfit-mcp
+	url = https://github.com/fjuliofontes/amazfit-mcp
+[submodule "submodules/matheus_amazfit-mcp"]
+	path = submodules/matheus_amazfit-mcp
+	url = https://github.com/MatheuslFavaretto/amazfit-mcp
