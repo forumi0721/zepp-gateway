@@ -29,6 +29,7 @@ class ZeppGateway:
         region_host: str | None = None,
         token_cache: Path | str | None | object = _UNSET,
         auth_method: str = "auto",
+        use_env: bool = True,
         timezone: str | dt.tzinfo | None = None,
         xlsx_path: str | Path | None = None,
         http: httpx.Client | None = None,
@@ -43,6 +44,7 @@ class ZeppGateway:
             region_host=region_host,
             token_cache=token_cache,
             auth_method=auth_method,
+            use_env=use_env,
             http=http,
         )
         self.reader = ReaderAdapter(self.auth, timezone=self.timezone, http=http)

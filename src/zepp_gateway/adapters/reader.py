@@ -10,6 +10,7 @@ import httpx
 
 from .._loader import ensure_submodules
 from ..auth import ZeppAuthManager
+from ..exceptions import ZeppAPIError
 from ..timezone import resolve_timezone, tz_name
 
 
@@ -111,8 +112,28 @@ class ReaderAdapter:
             return (today - dt.timedelta(days=days)).isoformat(), today.isoformat()
         return from_date, to_date
 
-    def get_auth_status(self) -> dict[str, Any]:
-        return self._auth.validate()
+    def get_auth_status(self, include_workout_count: bool = False) -> dict[str, Any]:
+        meta = self._auth.validate()
+        meta["logged_in"] = bool(meta.get("user_id"))
+        meta["timezone"] = tz_name(self.timezone)
+        if include_workout_count:
+            items, collected, _, _ = self._fetch_all_workouts(
+                from_date="1970-01-01",
+                to_date=dt.datetime.now(self.timezone).date().isoformat(),
+            )
+            if collected.status == "error":
+                raise ZeppAPIError(
+                    "Failed to count workouts on record.",
+                    status_code=collected.error.http_status if collected.error else None,
+                    error_kind=collected.error.error_kind if collected.error else None,
+                )
+            meta["workouts_on_record"] = len(items)
+            meta["workouts_truncated"] = collected.status == "partial"
+        return meta
+
+    def get_status(self, include_workout_count: bool = True) -> dict[str, Any]:
+        """Alias for get_auth_status(include_workout_count=True) matching fjulio zepp_status."""
+        return self.get_auth_status(include_workout_count=include_workout_count)
 
     def get_profile(self, include_devices: bool = True) -> dict[str, Any]:
         ensure_submodules()
@@ -145,6 +166,13 @@ class ReaderAdapter:
         from zepp_mcp import client as api
 
         outcome = api.devices(self._client())
+        if outcome.status == "error":
+            raise ZeppAPIError(
+                outcome.note or "Failed to fetch devices from Zepp API.",
+                status_code=outcome.http_status,
+                error_kind=outcome.error_kind,
+                response=outcome.as_dict(),
+            )
         if outcome.status != "ok" or not isinstance(outcome.data, dict):
             return []
         names = f_norm.device_names()
@@ -356,14 +384,20 @@ class ReaderAdapter:
         sport: str | None = None,
     ) -> tuple[list[dict[str, Any]], Any, str, str]:
         ensure_submodules()
+        import normalize as f_norm
         from zepp_mcp import client as api
         from zepp_mcp import sports, workouts
 
-        start, end = self._default_range(from_date, to_date, days=90)
+        if from_date is None and to_date is None:
+            start = "1970-01-01"
+            end = dt.datetime.now(self.timezone).date().isoformat()
+        else:
+            start, end = self._default_range(from_date, to_date, days=90)
         collected = api.workout_history_all(self._client(), start, end)
         if collected.status == "error":
             return [], collected, start, end
 
+        device_map = f_norm.device_names()
         items: list[dict[str, Any]] = []
         for r in collected.items:
             if r.get("trackid") and r.get("source"):
@@ -376,6 +410,47 @@ class ReaderAdapter:
                 continue
             if sport and not sports.matches(norm, sport):
                 continue
+
+            # Enrich with fjulio UI-compatible aliases & device model name
+            summary = norm.get("summary") or {}
+            dev_id = str(r.get("devicesource") or "") or None
+            device_name = device_map.get(dev_id, dev_id) if dev_id else None
+            if device_name is not None:
+                norm["device"] = device_name
+            norm.setdefault("trackid", norm.get("track_id"))
+            norm.setdefault("type", norm.get("sport_code"))
+            norm.setdefault("start", norm.get("start_local"))
+            norm.setdefault("end", norm.get("end_local"))
+            if summary.get("moving_time_seconds") is not None:
+                norm.setdefault("duration_s", summary["moving_time_seconds"])
+            if norm.get("elapsed_seconds") is not None:
+                norm.setdefault("elapsed_s", norm["elapsed_seconds"])
+            if summary.get("distance_metres") is not None:
+                norm.setdefault("distance_m", summary["distance_metres"])
+            if summary.get("calorie") is not None:
+                norm.setdefault("calories", summary["calorie"])
+            if summary.get("avg_heart_rate") is not None:
+                norm.setdefault("avg_hr", summary["avg_heart_rate"])
+            if summary.get("max_heart_rate") is not None:
+                norm.setdefault("max_hr", summary["max_heart_rate"])
+            if summary.get("min_heart_rate") is not None:
+                norm.setdefault("min_hr", summary["min_heart_rate"])
+            if summary.get("exercise_load") is not None:
+                norm.setdefault("training_load", summary["exercise_load"])
+            if summary.get("VO2_max") is not None:
+                norm.setdefault("vo2max", summary["VO2_max"])
+            if summary.get("aerobic_training_effect") is not None:
+                norm.setdefault("aerobic_te", summary["aerobic_training_effect"])
+            if summary.get("anaerobic_training_effect") is not None:
+                norm.setdefault("anaerobic_te", summary["anaerobic_training_effect"])
+            if summary.get("avg_cadence_per_minute") is not None:
+                norm.setdefault("avg_cadence_spm", summary["avg_cadence_per_minute"])
+            if summary.get("max_cadence_per_minute") is not None:
+                norm.setdefault("max_cadence_spm", summary["max_cadence_per_minute"])
+            if summary.get("avg_power_watts") is not None:
+                norm.setdefault("avg_power_w", summary["avg_power_watts"])
+            if summary.get("max_power_watts") is not None:
+                norm.setdefault("max_power_w", summary["max_power_watts"])
             items.append(norm)
 
         items.sort(key=lambda i: i.get("start_local") or "", reverse=True)
@@ -503,7 +578,11 @@ class ReaderAdapter:
             from_date=start, to_date=to_date, sport=sport
         )
         if collected.status == "error":
-            return []
+            raise ZeppAPIError(
+                "Failed to fetch workout history for summarize_workouts.",
+                status_code=collected.error.http_status if collected.error else None,
+                error_kind=collected.error.error_kind if collected.error else None,
+            )
 
         buckets: dict[tuple[str, str], dict[str, Any]] = {}
         for w in items:
@@ -716,6 +795,60 @@ class ReaderAdapter:
             raise ValueError(f"Unknown health metric: {metric!r}")
 
         days = [d for d in days if start <= str(d.get("date") or "")[:10] <= end]
+        for d in days:
+            if metric == "readiness":
+                if "readiness_score" in d:
+                    d.setdefault("score", d["readiness_score"])
+                if "sleep_hrv_rmssd_ms" in d:
+                    d.setdefault("overnight_hrv", d["sleep_hrv_rmssd_ms"])
+                    d.setdefault("overnight_hrv_ms", d["sleep_hrv_rmssd_ms"])
+                if "sleep_resting_hr_bpm" in d:
+                    d.setdefault("sleeping_rhr", d["sleep_resting_hr_bpm"])
+                if "sleep_breathing_score" in d:
+                    d.setdefault("breathing_score", d["sleep_breathing_score"])
+                if "physical_score" in d:
+                    d.setdefault("physical_recovery_score", d["physical_score"])
+                if "mental_score" in d:
+                    d.setdefault("mental_recovery_score", d["mental_score"])
+                if "skin_temperature_score" in d:
+                    d.setdefault("skin_temp_score", d["skin_temperature_score"])
+            elif metric == "pai":
+                if "pai_earned_today" in d:
+                    d.setdefault("daily_pai", d["pai_earned_today"])
+                if "pai_7_day" in d:
+                    d.setdefault("weekly_pai", d["pai_7_day"])
+                if "resting_heart_rate_bpm" in d:
+                    d.setdefault("resting_hr", d["resting_heart_rate_bpm"])
+                if "max_heart_rate_bpm" in d:
+                    d.setdefault("max_hr", d["max_heart_rate_bpm"])
+            elif metric == "spo2":
+                if "sleep_breathing_score" in d:
+                    d.setdefault("score", d["sleep_breathing_score"])
+                if "odi_events_per_hour" in d:
+                    d.setdefault("odi_per_hour", d["odi_events_per_hour"])
+                if "odi_event_count" in d:
+                    d.setdefault("desaturation_events", d["odi_event_count"])
+                if "valid_duration_minutes" in d:
+                    d.setdefault("measured_min", d["valid_duration_minutes"])
+                d.setdefault(
+                    "overnight",
+                    {
+                        k: v
+                        for k, v in {
+                            "score": d.get("score"),
+                            "odi_per_hour": d.get("odi_per_hour"),
+                            "desaturation_events": d.get("desaturation_events"),
+                            "measured_min": d.get("measured_min"),
+                        }.items()
+                        if v is not None
+                    },
+                )
+            elif metric == "stress":
+                zones = d.get("zones_percent")
+                if isinstance(zones, dict):
+                    for z_key in ("relaxed", "normal", "medium", "high"):
+                        if z_key in zones:
+                            d.setdefault(f"pct_{z_key}", zones[z_key])
         return {
             "status": col.status,
             "metric": metric,

@@ -74,34 +74,62 @@ class ZeppAuthManager:
         region_host: str | None = None,
         token_cache: Path | str | None | object = _UNSET,
         auth_method: str = "auto",
+        use_env: bool = True,
         http: httpx.Client | None = None,
     ) -> None:
-        self.email = email or os.environ.get("ZEPP_EMAIL")
-        self.password = (
-            password
-            or os.environ.get("ZEPP_PASSWORD")
-            or os.environ.get("ZEPP_PASS")
-        )
-        self.country = country or os.environ.get("ZEPP_COUNTRY", "US")
+        explicit_email = email
+        explicit_password = password
+        explicit_token = app_token
+        explicit_uid = user_id
+
+        self.use_env = use_env
+        if use_env:
+            self.email = explicit_email or os.environ.get("ZEPP_EMAIL")
+            self.password = (
+                explicit_password
+                or os.environ.get("ZEPP_PASSWORD")
+                or os.environ.get("ZEPP_PASS")
+            )
+            self.country = country or os.environ.get("ZEPP_COUNTRY", "US")
+            self._explicit_region = region_host or os.environ.get(
+                "ZEPP_REGION_HOST", DEFAULT_REGION_HOST
+            )
+        else:
+            self.email = explicit_email
+            self.password = explicit_password
+            self.country = country or "US"
+            self._explicit_region = region_host or DEFAULT_REGION_HOST
+
         self.auth_method = auth_method
 
-        env_token = app_token or os.environ.get("ZEPP_APP_TOKEN")
-        env_uid = user_id or os.environ.get("ZEPP_USER_ID")
-        self._explicit_region = region_host or os.environ.get(
-            "ZEPP_REGION_HOST", DEFAULT_REGION_HOST
-        )
+        # Explicit Vault email+password must take precedence over ambient env tokens.
+        if explicit_token and explicit_uid:
+            resolved_token: str | None = explicit_token
+            resolved_uid: str | None = str(explicit_uid)
+        elif explicit_email and explicit_password:
+            resolved_token = None
+            resolved_uid = None
+        elif use_env:
+            resolved_token = explicit_token or os.environ.get("ZEPP_APP_TOKEN")
+            resolved_uid = explicit_uid or os.environ.get("ZEPP_USER_ID")
+        else:
+            resolved_token = None
+            resolved_uid = None
 
         if token_cache is None:
             self.token_cache: Path | None = None
         elif token_cache is _UNSET:
-            cache_env = os.environ.get("ZEPP_TOKEN_CACHE")
-            if cache_env is not None:
-                if cache_env.lower() in ("0", "off", "none", ""):
-                    self.token_cache = None
+            if use_env:
+                cache_env = os.environ.get("ZEPP_TOKEN_CACHE")
+                if cache_env is not None:
+                    if cache_env.lower() in ("0", "off", "none", ""):
+                        self.token_cache = None
+                    else:
+                        self.token_cache = Path(cache_env).expanduser()
                 else:
-                    self.token_cache = Path(cache_env).expanduser()
+                    self.token_cache = DEFAULT_TOKEN_CACHE
             else:
-                self.token_cache = DEFAULT_TOKEN_CACHE
+                self.token_cache = None
         else:
             text = str(token_cache).strip()
             if text.lower() in ("0", "off", "none", ""):
@@ -111,10 +139,10 @@ class ZeppAuthManager:
 
         self._http = http
         self._credential: UnifiedCredential | None = None
-        if env_token and env_uid:
+        if resolved_token and resolved_uid:
             self._credential = UnifiedCredential(
-                app_token=env_token,
-                user_id=str(env_uid),
+                app_token=resolved_token,
+                user_id=str(resolved_uid),
                 region_host=self._explicit_region,
                 country_code=self.country,
                 expires_at=0.0,

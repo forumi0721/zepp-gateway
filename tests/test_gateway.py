@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from zepp_gateway import UnifiedCredential, ZeppGateway, ensure_submodules
+from zepp_gateway import UnifiedCredential, ZeppAPIError, ZeppGateway, ensure_submodules
 from zepp_gateway._loader import validate_submodules
 
 
@@ -421,3 +421,209 @@ def test_wheel_bundles_vendor_submodules(tmp_path: Path) -> None:
         assert "zepp_gateway/_vendor/dhaval/zepp_mcp/__init__.py" in names
         assert "zepp_gateway/_vendor/fjulio/zepp_client.py" in names
         assert "zepp_gateway/_vendor/matheus/amazfit_mcp/__init__.py" in names
+
+        # Clean-environment isolation test: extract wheel to tmp_path/site and import
+        # from a fresh Python subprocess outside the repo (no submodules/ directory).
+        site_dir = tmp_path / "site"
+        zf.extractall(site_dir)
+
+    isolated = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from zepp_gateway import ZeppGateway, ensure_submodules; "
+                "ensure_submodules(); "
+                "gw = ZeppGateway(app_token='t', user_id='u', token_cache=None); "
+                "assert gw.validate_auth()['user_id'] == 'u'"
+            ),
+        ],
+        cwd=str(tmp_path),
+        env={"PYTHONPATH": str(site_dir), "PATH": ""},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert isolated.returncode == 0
+
+
+def test_build_hook_fails_fast_when_submodules_missing(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    shutil.copy2(repo_root / "pyproject.toml", tmp_path / "pyproject.toml")
+    shutil.copy2(repo_root / "hatch_build.py", tmp_path / "hatch_build.py")
+    (tmp_path / "README.md").write_text("# test", encoding="utf-8")
+    (tmp_path / "src" / "zepp_gateway").mkdir(parents=True)
+    (tmp_path / "src" / "zepp_gateway" / "__init__.py").write_text("", encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", str(tmp_path), "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "Cannot build zepp-gateway: missing upstream submodule" in proc.stderr + proc.stdout
+
+
+def test_vault_credentials_override_env_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZEPP_APP_TOKEN", "env_tok")
+    monkeypatch.setenv("ZEPP_USER_ID", "env_uid")
+
+    # Explicit email+password must NOT use ZEPP_APP_TOKEN/ZEPP_USER_ID
+    gw_vault = ZeppGateway(
+        email="vault@example.com",
+        password="secret",
+        country="KR",
+        token_cache=None,
+    )
+    assert gw_vault.auth._credential is None
+    assert gw_vault.auth.email == "vault@example.com"
+
+    # use_env=False must ignore all ZEPP_* env vars
+    gw_no_env = ZeppGateway(
+        email="vault@example.com",
+        password="secret",
+        use_env=False,
+    )
+    assert gw_no_env.auth._credential is None
+    assert gw_no_env.auth.token_cache is None
+
+
+def test_error_propagation_vs_empty_data() -> None:
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="server error")
+
+    gw_err = ZeppGateway(
+        app_token="t",
+        user_id="u",
+        token_cache=None,
+        http=httpx.Client(transport=httpx.MockTransport(err_handler)),
+    )
+    with pytest.raises(ZeppAPIError):
+        gw_err.reader.get_devices()
+    with pytest.raises(ZeppAPIError):
+        gw_err.reader.summarize_workouts(from_date="2026-11-01", to_date="2026-11-10")
+    with pytest.raises(ZeppAPIError):
+        gw_err.analyzer.get_fitness_fatigue(from_date="2026-11-01", to_date="2026-11-10")
+
+    def empty_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": []})
+
+    gw_empty = ZeppGateway(
+        app_token="t",
+        user_id="u",
+        token_cache=None,
+        http=httpx.Client(transport=httpx.MockTransport(empty_handler)),
+    )
+    assert gw_empty.reader.get_devices() == []
+
+
+def test_ui_contract_aliases_and_all_time_workouts() -> None:
+    ts = int(dt.datetime(2026, 11, 20, 7, 0, tzinfo=dt.UTC).timestamp())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "history.json" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "summary": [
+                            {
+                                "trackid": str(ts),
+                                "end_time": str(ts + 1800),
+                                "type": 1,
+                                "run_time": 1800,
+                                "dis": 5000,
+                                "calorie": 310,
+                                "avg_heart_rate": 150,
+                                "devicesource": "10289411",
+                            }
+                        ],
+                        "next": -1,
+                    }
+                },
+            )
+        if "events" in path:
+            et = request.url.params.get("eventType")
+            ms = int(dt.datetime(2026, 11, 20, 7, 0, tzinfo=dt.UTC).timestamp() * 1000)
+            if et == "readiness":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "timestamp": ms,
+                                "value": json.dumps(
+                                    {"timestamp": ms, "rdnsScore": 88, "sleepHRV": 65}
+                                ),
+                            }
+                        ]
+                    },
+                )
+            if et == "PaiHealthInfo":
+                return httpx.Response(
+                    200,
+                    json={"items": [{"timestamp": ms, "dailyPai": 12.5, "totalPai": 74.0}]},
+                )
+        return httpx.Response(200, json={"items": []})
+
+    gw = ZeppGateway(
+        app_token="t",
+        user_id="u",
+        token_cache=None,
+        timezone="Asia/Seoul",
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    listed = gw.reader.list_workouts()
+    assert listed["range"]["from"] == "1970-01-01"
+    w = listed["workouts"][0]
+    assert w["device"] == "Amazfit Helio Strap"
+    assert w["distance_m"] == 5000
+    assert w["trackid"] == str(ts)
+
+    status = gw.reader.get_auth_status(include_workout_count=True)
+    assert status["workouts_on_record"] == 1
+    assert status["logged_in"] is True
+
+    r_res = gw.reader.get_health_metrics(
+        "readiness", from_date="2026-11-19", to_date="2026-11-21"
+    )
+    assert r_res["days"][0]["score"] == 88
+    assert r_res["days"][0]["overnight_hrv"] == 65
+
+    p_res = gw.reader.get_health_metrics(
+        "pai", from_date="2026-11-19", to_date="2026-11-21"
+    )
+    assert p_res["days"][0]["daily_pai"] == 12.5
+    assert p_res["days"][0]["weekly_pai"] == 74.0
+
+
+def test_analyzer_over_1000_workouts() -> None:
+    gw = ZeppGateway(app_token="t", user_id="u", token_cache=None)
+    base_day = dt.date(2026, 1, 1)
+    mock_workouts = [
+        {
+            "sport": "outdoor_running",
+            "start_local": f"{(base_day + dt.timedelta(days=i % 300)).isoformat()}T07:00:00",
+            "elapsed_seconds": 1800,
+            "summary": {
+                "moving_time_seconds": 1800,
+                "distance_metres": 5000,
+                "avg_heart_rate": 150,
+            },
+        }
+        for i in range(1250)
+    ]
+    gw.reader.list_workouts = MagicMock(
+        return_value={"status": "ok", "truncated": False, "workouts": mock_workouts}
+    )
+    workouts = gw.analyzer.build_cloud_workouts("2026-01-01", "2026-12-31")
+    assert len(workouts) == 1250
+    gw.reader.list_workouts.assert_called_once_with(
+        from_date="2026-01-01", to_date="2026-12-31", limit=None
+    )
