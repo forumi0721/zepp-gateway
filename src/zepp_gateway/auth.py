@@ -16,6 +16,7 @@ from ._loader import ensure_submodules
 
 DEFAULT_TOKEN_CACHE = Path.home() / ".cache" / "zepp-gateway" / "token.json"
 DEFAULT_REGION_HOST = "api-mifit.zepp.com"
+_UNSET = object()
 
 
 class ZeppAuthError(RuntimeError):
@@ -71,7 +72,7 @@ class ZeppAuthManager:
         app_token: str | None = None,
         user_id: str | None = None,
         region_host: str | None = None,
-        token_cache: Path | str | None = DEFAULT_TOKEN_CACHE,
+        token_cache: Path | str | None | object = _UNSET,
         auth_method: str = "auto",
         http: httpx.Client | None = None,
     ) -> None:
@@ -90,16 +91,23 @@ class ZeppAuthManager:
             "ZEPP_REGION_HOST", DEFAULT_REGION_HOST
         )
 
-        cache_env = os.environ.get("ZEPP_TOKEN_CACHE")
-        if cache_env is not None:
-            if cache_env.lower() in ("0", "off", "none", ""):
-                self.token_cache: Path | None = None
+        if token_cache is None:
+            self.token_cache: Path | None = None
+        elif token_cache is _UNSET:
+            cache_env = os.environ.get("ZEPP_TOKEN_CACHE")
+            if cache_env is not None:
+                if cache_env.lower() in ("0", "off", "none", ""):
+                    self.token_cache = None
+                else:
+                    self.token_cache = Path(cache_env).expanduser()
             else:
-                self.token_cache = Path(cache_env).expanduser()
-        elif token_cache is None:
-            self.token_cache = None
+                self.token_cache = DEFAULT_TOKEN_CACHE
         else:
-            self.token_cache = Path(token_cache).expanduser()
+            text = str(token_cache).strip()
+            if text.lower() in ("0", "off", "none", ""):
+                self.token_cache = None
+            else:
+                self.token_cache = Path(text).expanduser()
 
         self._http = http
         self._credential: UnifiedCredential | None = None
@@ -143,11 +151,33 @@ class ZeppAuthManager:
         self._save_cached(self._credential)
         return self._credential
 
-    def clear_cache(self) -> None:
+    def login(self, force: bool = True) -> UnifiedCredential:
+        """Explicitly authenticate and return the active credential."""
+        return self.get_credential(force_refresh=force)
+
+    def validate(self) -> dict[str, Any]:
+        """Ensure a valid credential exists and return non-secret metadata."""
+        cred = self.get_credential(force_refresh=False)
+        return {
+            "status": "ok",
+            "user_id": cred.user_id,
+            "region_host": cred.region_host,
+            "country_code": cred.country_code,
+            "auth_source": cred.auth_source,
+            "expired": cred.expired,
+            "expires_at": cred.expires_at,
+            "in_memory_only": self.token_cache is None,
+        }
+
+    def logout(self, clear_disk_cache: bool = False) -> None:
+        """Clear in-memory credential (and optionally the disk cache)."""
         self._credential = None
-        if self.token_cache:
+        if clear_disk_cache and self.token_cache:
             with contextlib.suppress(OSError):
                 self.token_cache.unlink(missing_ok=True)
+
+    def clear_cache(self) -> None:
+        self.logout(clear_disk_cache=True)
 
     def _login_via_dhaval(self) -> UnifiedCredential:
         ensure_submodules()

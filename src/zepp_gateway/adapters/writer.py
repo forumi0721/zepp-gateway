@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import contextlib
-import os
 from datetime import date, timedelta
 from datetime import time as dtime
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from .._loader import ensure_submodules
 from ..auth import ZeppAuthManager
+from ..timezone import date_range_ms, resolve_timezone
 
 
 class WriterAdapter:
     """Writes workout templates and calendar entries via fjulio_amazfit-mcp."""
 
-    def __init__(self, auth: ZeppAuthManager) -> None:
+    def __init__(self, auth: ZeppAuthManager, timezone: ZoneInfo | None = None) -> None:
         self._auth = auth
+        self.timezone: ZoneInfo = timezone or resolve_timezone(None)
         self._fjulio_client: Any = None
 
     def _client(self) -> Any:
@@ -48,16 +49,13 @@ class WriterAdapter:
         self._fjulio_client.auth_source = cred.auth_source
         return self._fjulio_client
 
-    @staticmethod
-    def _calendar_tz() -> ZoneInfo:
-        name = os.environ.get("ZEPP_TIMEZONE")
-        if not name:
-            link = os.path.realpath("/etc/localtime")
-            name = link.split("zoneinfo/", 1)[1] if "zoneinfo/" in link else "UTC"
-        try:
-            return ZoneInfo(name)
-        except (ValueError, ZoneInfoNotFoundError):
-            return ZoneInfo("UTC")
+    def clear_token(self) -> None:
+        if self._fjulio_client is not None:
+            self._fjulio_client._app_token = None
+            self._fjulio_client._user_id = None
+
+    def _calendar_tz(self) -> ZoneInfo:
+        return self.timezone
 
     def list_workout_templates(self) -> list[dict[str, Any]]:
         ensure_submodules()
@@ -101,13 +99,12 @@ class WriterAdapter:
         to_date: str | None = None,
     ) -> list[dict[str, Any]]:
         ensure_submodules()
-        import normalize as N
         import training as T
 
         lo = date.fromisoformat(from_date) if from_date else date.today()
         hi = date.fromisoformat(to_date) if to_date else (lo + timedelta(weeks=10))
-        frm, to = N.date_range_ms(lo.isoformat(), hi.isoformat())
         tz = self._calendar_tz()
+        frm, to = date_range_ms(lo.isoformat(), hi.isoformat(), tz)
         out = [
             T.calendar_entry_summary(e, tz)
             for e in self._client().training_calendar(frm, to)
@@ -127,7 +124,6 @@ class WriterAdapter:
         if_exists: str = "skip",
     ) -> dict[str, Any]:
         ensure_submodules()
-        import normalize as N
         import training as T
 
         if if_exists not in {"skip", "replace", "add"}:
@@ -143,7 +139,7 @@ class WriterAdapter:
         replaced: list[str] = []
 
         if if_exists != "add":
-            frm, to = N.date_range_ms(day_.isoformat(), day_.isoformat())
+            frm, to = date_range_ms(day_.isoformat(), day_.isoformat(), tz)
             for entry in cli.training_calendar(frm, to):
                 s = T.calendar_entry_summary(entry, tz)
                 if s["date"] == day_.isoformat() and (s["title"] or "").strip() == title.strip():
@@ -151,8 +147,13 @@ class WriterAdapter:
                         return {"skipped": "already scheduled", **s}
                     cli.delete_calendar_entry(s["id"])
                     if s["template_id"]:
-                        with contextlib.suppress(Exception):
-                            cli.delete_training_template(s["template_id"])
+                        found = cli.training_templates(workout_ids=[s["template_id"]])
+                        if any(
+                            t.get("id") == s["template_id"] and t.get("sourceType") == 1
+                            for t in found
+                        ):
+                            with contextlib.suppress(Exception):
+                                cli.delete_training_template(s["template_id"])
                     replaced.append(s["id"])
 
         template = cli.save_training_template(body)
