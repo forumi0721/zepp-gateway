@@ -141,7 +141,11 @@ class ZeppAuthManager:
                 self.token_cache = Path(text).expanduser()
 
         self._cache_identity = (
-            hashlib.sha256(json.dumps([self.email, self.country, self._explicit_region, self.auth_method]).encode()).hexdigest()
+            hashlib.sha256(
+                json.dumps(
+                    [self.email, self.country, self._explicit_region, self.auth_method]
+                ).encode()
+            ).hexdigest()
             if self.email and not resolved_token else None
         )
         self._lock = threading.RLock()
