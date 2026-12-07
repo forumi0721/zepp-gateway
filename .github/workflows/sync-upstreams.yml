@@ -6,6 +6,10 @@ on:
     - cron: "0 0 * * 1"
   workflow_dispatch:
 
+concurrency:
+  group: sync-upstream-submodules
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: write
@@ -30,7 +34,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git submodule update --remote --merge
+          git submodule update --remote --checkout
+          git diff --submodule=log > "$RUNNER_TEMP/upstream-changes.md"
           if git diff --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -47,6 +52,19 @@ jobs:
           ruff check .
           pytest
 
+      - name: Prepare review context
+        if: steps.update.outputs.changed == 'true'
+        env:
+          TEST_STATUS: ${{ steps.test.outcome }}
+        run: |
+          {
+            echo '## Upstream changes'
+            echo '```text'
+            cat "$RUNNER_TEMP/upstream-changes.md"
+            echo '```'
+            echo "Test status: $TEST_STATUS"
+          } > "$RUNNER_TEMP/pr-body.md"
+
       - name: Create Pull Request for Copilot review
         if: steps.update.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v8
@@ -55,15 +73,8 @@ jobs:
           branch: sync/upstream-submodules
           delete-branch: true
           title: "chore(submodules): sync upstream Zepp/Amazfit repositories"
-          body: |
-            Automated weekly sync of the three upstream submodules:
-            - `submodules/dhaval_zepp-mcp`
-            - `submodules/fjulio_amazfit-mcp`
-            - `submodules/matheus_amazfit-mcp`
+          body-path: ${{ runner.temp }}/pr-body.md
 
-            **Test status**: `${{ steps.test.outcome }}`
-
-            ### Review Checklist (for Copilot / Maintainer)
-            - [ ] Verify `ZeppAuthManager` token injection still matches `dhaval_zepp-mcp` and `fjulio_amazfit-mcp` signatures.
-            - [ ] Verify `ReaderAdapter`, `WriterAdapter`, and `AnalyzerAdapter` imports and return shapes.
-            - [ ] Confirm `pytest` passes cleanly.
+      - name: Fail workflow if regression tests failed
+        if: steps.test.outcome == 'failure'
+        run: exit 1
