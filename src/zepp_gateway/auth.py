@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import tempfile
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +28,7 @@ class ZeppAuthError(RuntimeError):
 
 @dataclass
 class UnifiedCredential:
-    app_token: str
+    app_token: str = field(repr=False)
     user_id: str
     region_host: str = DEFAULT_REGION_HOST
     country_code: str = "US"
@@ -137,6 +140,15 @@ class ZeppAuthManager:
             else:
                 self.token_cache = Path(text).expanduser()
 
+        self._cache_identity = (
+            hashlib.sha256(
+                json.dumps(
+                    [self.email, self.country, self._explicit_region, self.auth_method]
+                ).encode()
+            ).hexdigest()
+            if self.email and not resolved_token else None
+        )
+        self._lock = threading.RLock()
         self._http = http
         self._credential: UnifiedCredential | None = None
         if resolved_token and resolved_uid:
@@ -150,6 +162,10 @@ class ZeppAuthManager:
             )
 
     def get_credential(self, force_refresh: bool = False) -> UnifiedCredential:
+        with self._lock:
+            return self._get_credential(force_refresh)
+
+    def _get_credential(self, force_refresh: bool) -> UnifiedCredential:
         if not force_refresh and self._credential and not self._credential.expired:
             return self._credential
 
@@ -224,8 +240,8 @@ class ZeppAuthManager:
                 expires_at=cred.expires_at,
                 auth_source="login",
             )
-        except LoginError as exc:
-            raise ZeppAuthError(str(exc)) from exc
+        except LoginError:
+            raise ZeppAuthError("Zepp mobile login failed") from None
         finally:
             if close_after:
                 client.close()
@@ -248,16 +264,18 @@ class ZeppAuthManager:
                 expires_at=time.time() + 2592000,
                 auth_source="web_login",
             )
-        except ZeppError as exc:
-            raise ZeppAuthError(str(exc)) from exc
+        except ZeppError:
+            raise ZeppAuthError("Zepp web login failed") from None
         finally:
             session.close()
 
     def _load_cached(self) -> UnifiedCredential | None:
-        if not self.token_cache or not self.token_cache.is_file():
+        if not self._cache_identity or not self.token_cache or not self.token_cache.is_file():
             return None
         try:
             blob = json.loads(self.token_cache.read_text(encoding="utf-8"))
+            if blob.get("cache_identity") != self._cache_identity:
+                return None
             cred = UnifiedCredential.from_json(blob)
             if cred.expired:
                 return None
@@ -266,17 +284,23 @@ class ZeppAuthManager:
             return None
 
     def _save_cached(self, cred: UnifiedCredential) -> None:
-        if not self.token_cache:
+        if not self.token_cache or not self._cache_identity:
             return
+        temp_path = None
         try:
             self.token_cache.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(
-                self.token_cache,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                0o600,
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(cred.to_json(), fh, indent=2)
-            self.token_cache.chmod(0o600)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.token_cache.parent,
+                prefix=".token-", delete=False,
+            ) as fh:
+                temp_path = Path(fh.name)
+                json.dump({**cred.to_json(), "cache_identity": self._cache_identity}, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temp_path, self.token_cache)
         except OSError:
             pass
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
